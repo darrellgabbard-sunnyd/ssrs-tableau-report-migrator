@@ -2,7 +2,7 @@ command: ['pnpm', 'run', 'start']
 health_check:
   path: /health
 env:
+#  - name: DATABRICKS_SQL_WAREHOUSE_ID
+#    value: "2fad446d2481b291"
  - name: DATABRICKS_SQL_WAREHOUSE_ID
-   value: "2fad446d2481b291"
-#  - name: DATABRICKS_WAREHOUSE_ID
-#    valueFrom: sql-warehouse
+   valueFrom: sql-warehouse

@@ -1,0 +1,63 @@
+@import "@databricks/appkit-ui/styles.css";
+
+:root {
+  --radius: 0.5rem;
+  /* SunnyData-inspired: warm off-white page, white cards, sunny-orange accent. */
+  --background: #f8f7f4;
+  --foreground: #1b1710;
+  --card: #ffffff;
+  --card-foreground: #1b1710;
+  --popover: #ffffff;
+  --popover-foreground: #1b1710;
+  --primary: #f58a1f;
+  --primary-foreground: #221806;
+  --secondary: #f0ece4;
+  --secondary-foreground: #2a2419;
+  --muted: #f0ece4;
+  --muted-foreground: #5f5b52;
+  --accent: #fce7d2;
+  --accent-foreground: #8a4a08;
+  --destructive: #c23636;
+  --destructive-foreground: #ffffff;
+  --success: #0f9d58;
+  --success-foreground: #ffffff;
+  --warning: #b07a0a;
+  --warning-foreground: #ffffff;
+  --border: #e7e1d7;
+  --input: #e7e1d7;
+  --ring: #f58a1f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* SunnyData dark: brown-black depth with warm orange glow. */
+    --background: #14100a;
+    --foreground: #f3eee5;
+    --card: #1e1811;
+    --card-foreground: #f3eee5;
+    --popover: #1e1811;
+    --popover-foreground: #f3eee5;
+    --primary: #f58a1f;
+    --primary-foreground: #1a1206;
+    --secondary: #2a2218;
+    --secondary-foreground: #f3eee5;
+    --muted: #241d15;
+    --muted-foreground: #b4a996;
+    --accent: #3a2914;
+    --accent-foreground: #fbd6a4;
+    --destructive: #f26d6d;
+    --destructive-foreground: #1a1206;
+    --success: #2fcf86;
+    --success-foreground: #14100a;
+    --warning: #e6a44a;
+    --warning-foreground: #14100a;
+    --border: rgba(255, 255, 255, 0.1);
+    --input: rgba(255, 255, 255, 0.14);
+    --ring: #f58a1f;
+  }
+}
+
+/* Branded sunny gradient — used for the app mark and small accents. */
+.brand-gradient {
+  background-image: linear-gradient(135deg, #f58a1f 0%, #ffb21a 100%);
+}

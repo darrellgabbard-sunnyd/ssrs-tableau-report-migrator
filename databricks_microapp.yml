@@ -1,0 +1,86 @@
+# Declarative Automation Bundle for the SSRS -> Tableau Report Migrator app.
+#
+# Deploy from this folder (the bundle root) with:
+#   databricks bundle validate -t <target>
+#   databricks bundle deploy   -t <target>
+#   databricks bundle run ssrs_tableau_report_migrator -t <target>
+
+bundle:
+  name: ssrs-tableau-report-migrator
+
+variables:
+  warehouse_id:
+    description: ID of the SQL warehouse the app uses for ai_gen() calls. Exposed to the app as the "sql-warehouse" resource (see app.yaml valueFrom).
+  app_name:
+    description: Name of the Databricks App (lowercase letters, digits, hyphens; max 30 chars; unique per workspace).
+    default: ssrs-tableau-report-migrator
+  app_space:
+    description: >-
+      App Space the app is created in. "default-app-space" is the Databricks-managed space that
+      "Build App with Genie" uses; apps in a space run as Micro Apps (scale-to-zero LIQUID compute,
+      Gen 2). The space is chosen when the app is created and the app's scopes must be allowed by it.
+    default: default-app-space
+
+resources:
+  apps:
+    ssrs_tableau_report_migrator:
+      name: ${var.app_name}
+      description: Convert SSRS (.rdl) reports and re-point Tableau workbooks to Databricks SQL.
+      # The app source is the bundle root itself (package.json, app.yaml, client/, server/, shared/).
+      # Files listed in .gitignore (node_modules/, dist/, .env, ...) are not uploaded.
+      source_code_path: .
+
+      # Deploy as a Micro App: place the app in an App Space. Do NOT set compute_size;
+      # the space assigns the scale-to-zero compute.
+      space: ${var.app_space}
+
+      # App resource that app.yaml reads with `valueFrom: sql-warehouse`.
+      # Deploying grants the app's service principal CAN_USE on this warehouse.
+      resources:
+        - name: sql-warehouse
+          description: SQL warehouse used for AI analysis (ai_gen)
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+
+#      # On-behalf-of-user scopes: browse Unity Catalog and run SQL / AI functions as the signed-in user.
+#      # Only the following fields are allowed: [name, description, space, source_code_path, resources]
+#      # [app, database, experiment, genie_space, job, secret, serving_endpoint, uc_securable].
+#      user_api_scopes:
+#        - sql:restricted-query
+#        - catalog.catalogs:read
+#        - catalog.schemas:read
+#        - catalog.tables:read
+#        - genie
+#        - ai-functions
+#        - ai-gateway
+
+      # Sharing: default-app-space has sharing_policy CREATOR_CANNOT_SHARE, so app-level grants
+      # are not allowed there. Only uncomment this when app_space is a standard App Space.
+      # permissions:
+      #   - level: CAN_USE
+      #     group_name: users
+
+targets:
+  # Development copy in the current (sunnydata) workspace. App names are NOT auto-prefixed
+  # in development mode, so the name is namespaced per developer to avoid clashing with the
+  # existing "ssrs-tableau-report-migrator" app.
+  dev:
+    mode: development
+    default: true
+    workspace:
+      #host: https://sunnydata.bricks.com
+      host: https://dbc-56f60291-144c.cloud.databricks.com # canonical host of sunnydata.databricks.com
+    variables:
+      app_name: ssrs-mig-${workspace.current_user.domain_friendly_name}
+      warehouse_id: bf13f380dfa0c4e9 # DBAcademy Warehouse
+
+  # The other (target) workspace. Fill in the host and warehouse ID before deploying.
+  prod:
+    mode: production
+    workspace:
+      host: https://<TARGET-WORKSPACE-HOST>
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      app_name: ssrs-tableau-report-migrator
+      warehouse_id: <TARGET-WAREHOUSE-ID>

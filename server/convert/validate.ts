@@ -34,8 +34,22 @@ export function validateTwb(xml: string): TwbValidation {
   }
 
   // 2) Required top-level structure.
-  if (!/<workbook[\s>]/i.test(xml) || !/<\/workbook>\s*$/i.test(xml.trim())) {
+  const workbookTag = xml.match(/<workbook\b[^>]*>/i)?.[0];
+  if (!workbookTag || !/<\/workbook>\s*$/i.test(xml.trim())) {
     errors.push('The workbook is missing its <workbook> root element.');
+  } else if (!/\bsource-build\s*=/.test(workbookTag)) {
+    // Tableau requires a source-build attribute on the root or refuses to load.
+    errors.push("The <workbook> root is missing the required 'source-build' attribute.");
+  }
+
+  // 2b) Worksheet windows must contain <cards> — Tableau's content model is
+  // `(cards, viewpoint?)` for worksheet windows; <viewpoints> is only valid in
+  // dashboard windows. The wrong element makes Tableau refuse to load.
+  for (const m of xml.matchAll(/<window\b[^>]*class=['"]worksheet['"][^>]*>([\s\S]*?)<\/window>/gi)) {
+    if (!/<cards[\s>/]/i.test(m[1])) {
+      errors.push('A worksheet window is missing its required <cards> section.');
+      break;
+    }
   }
   if (!/<datasources>[\s\S]*<datasource[\s>]/i.test(xml)) {
     errors.push('The workbook has no data sources.');

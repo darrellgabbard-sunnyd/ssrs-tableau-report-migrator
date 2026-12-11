@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -30,6 +30,8 @@ import {
   Bot,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CircleDashed,
   Code2,
   Loader2,
@@ -44,7 +46,7 @@ import {
 } from 'lucide-react';
 import { Combobox } from '@/components/Combobox';
 import { useCatalog } from '@/lib/useCatalog';
-import { recommendModel, translateDates } from '@/lib/api';
+import { recommendModel, translateDates, translateSql } from '@/lib/api';
 import type {
   AiModelRecommendation,
   CatalogColumn,
@@ -293,7 +295,7 @@ export function MapStep({
 
   // Publish explicit source-table -> Databricks-table matches to the parent so
   // the export can re-point joins precisely.
-  useEffect(() => {
+  const allTableMappings = useMemo(() => {
     const tms: TableMapping[] = [];
     for (const ds of model.dataSets) {
       const labels = sourceLabelsFor(ds.name);
@@ -318,8 +320,23 @@ export function MapStep({
         }
       });
     }
-    onTableMappingsChange(tms);
-  }, [targets, model.dataSets, sourceLabelsFor, onTableMappingsChange]);
+    return tms;
+  }, [targets, model.dataSets, sourceLabelsFor]);
+
+  useEffect(() => {
+    onTableMappingsChange(allTableMappings);
+  }, [allTableMappings, onTableMappingsChange]);
+
+  // Set or clear a per-dataset hand-edited SQL override.
+  const setSqlOverride = useCallback(
+    (dsName: string, sql: string | null) => {
+      const next = { ...sqlOverrides };
+      if (sql && sql.trim()) next[dsName] = sql;
+      else delete next[dsName];
+      onSqlOverridesChange(next);
+    },
+    [sqlOverrides, onSqlOverridesChange]
+  );
 
   const columnsOf = useCallback(
     (t: TargetTable): CatalogColumn[] => {
@@ -689,6 +706,18 @@ export function MapStep({
                 <AiPanel
                   rec={aiState[ds.name]!.rec!}
                   onApply={() => applyAi(ds, aiState[ds.name]!.rec!)}
+                />
+              )}
+
+              {ds.commandText && !computed && (
+                <DatasetSqlEditor
+                  model={model}
+                  dataset={ds}
+                  mappings={Object.values(mappings)}
+                  tableMappings={allTableMappings.filter((t) => t.datasetName === ds.name)}
+                  override={sqlOverrides[ds.name]}
+                  onApply={(sql) => setSqlOverride(ds.name, sql)}
+                  onClear={() => setSqlOverride(ds.name, null)}
                 />
               )}
 
@@ -1092,6 +1121,143 @@ export function MapStep({
           </Card>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * Advanced editor: lets the user hand-write the dataset's SQL (SELECT / FROM /
+ * JOINs / WHERE). When set, the export uses this query verbatim as Tableau
+ * Custom SQL for the dataset, overriding the table-mapping dropdowns. Report
+ * `@parameters` are converted to Tableau parameters automatically on export.
+ */
+function DatasetSqlEditor({
+  model,
+  dataset,
+  mappings,
+  tableMappings,
+  override,
+  onApply,
+  onClear,
+}: {
+  model: ReportModel;
+  dataset: SsrsDataSet;
+  mappings: ColumnMapping[];
+  tableMappings: TableMapping[];
+  override?: string;
+  onApply: (sql: string) => void;
+  onClear: () => void;
+}) {
+  const [open, setOpen] = useState(!!override);
+  const [text, setText] = useState(override ?? '');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  // Keep the box in sync when the override changes elsewhere (e.g. AI apply).
+  useEffect(() => {
+    setText(override ?? '');
+  }, [override]);
+
+  const dirty = text.trim() !== (override ?? '').trim();
+
+  const loadConverted = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const first = tableMappings.find((t) => t.targetCatalog);
+      const { sql } = await translateSql({
+        model,
+        datasetName: dataset.name,
+        mappings,
+        tableMappings,
+        catalog: first?.targetCatalog,
+        schema: first?.targetSchema,
+      });
+      setText(sql);
+      setLoaded(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load the converted query.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border bg-muted/30">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
+      >
+        {open ? (
+          <ChevronDown className="h-4 w-4 text-muted-foreground" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-muted-foreground" />
+        )}
+        <Code2 className="h-4 w-4 text-muted-foreground" />
+        Edit the query SQL directly
+        <span className="text-xs font-normal text-muted-foreground">(advanced)</span>
+        {override && (
+          <Badge variant="secondary" className="ml-auto gap-1">
+            <CheckCircle2 className="h-3 w-3" />
+            Custom SQL in use
+          </Badge>
+        )}
+      </button>
+
+      {open && (
+        <div className="space-y-3 border-t px-4 py-3">
+          <p className="text-xs text-muted-foreground">
+            Write the <span className="font-medium text-foreground">SELECT</span>,{' '}
+            <span className="font-medium text-foreground">FROM</span>,{' '}
+            <span className="font-medium text-foreground">JOIN</span> and{' '}
+            <span className="font-medium text-foreground">WHERE</span> yourself. When set, this exact
+            query is used for the dataset as Tableau Custom SQL — it overrides the table matches
+            above. Report parameters like <code className="font-mono">@startdate</code> are converted
+            to Tableau parameters on export. Start from the auto-converted query and tweak it.
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={() => void loadConverted()} disabled={loading}>
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Code2 className="h-4 w-4" />}
+              {loaded || override ? 'Reload converted query' : 'Load converted query'}
+            </Button>
+            {override && (
+              <Button variant="ghost" size="sm" onClick={onClear}>
+                <X className="h-4 w-4" />
+                Remove custom SQL
+              </Button>
+            )}
+          </div>
+
+          {error && (
+            <Alert variant="destructive">
+              <TriangleAlert className="h-4 w-4" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            rows={12}
+            spellCheck={false}
+            placeholder={'SELECT ...\nFROM `catalog`.`schema`.`table` t\nJOIN ... ON ...\nWHERE ...'}
+            className="w-full rounded-md border bg-background p-3 font-mono text-xs leading-relaxed text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => onApply(text)} disabled={!text.trim() || !dirty}>
+              <CheckCircle2 className="h-4 w-4" />
+              {override ? 'Update custom SQL' : 'Use this SQL'}
+            </Button>
+            {override && !dirty && (
+              <span className="text-xs text-muted-foreground">Saved — used on export.</span>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

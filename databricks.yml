@@ -56,6 +56,7 @@ targets:
     mode: development
     default: true
     workspace:
+      #host: https://sunnydata.bricks.com
       host: https://dbc-56f60291-144c.cloud.databricks.com # canonical host of sunnydata.databricks.com
     variables:
       app_name: ssrs-mig-${workspace.current_user.domain_friendly_name}

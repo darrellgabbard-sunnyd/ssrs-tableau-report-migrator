@@ -4,6 +4,9 @@ import type {
   DatabricksConnection,
   ReportItem,
   ReportModel,
+  SqlJoin,
+  SsrsDataSet,
+  SsrsDataSource,
   SsrsField,
   TableMapping,
 } from '../../shared/model.js';
@@ -109,6 +112,12 @@ interface Datasource {
   table: string;
   /** When set, the datasource uses this as a Custom SQL relation (preserves joins). */
   customSql?: string;
+  /** When set, the full native <relation> tree (single table or join) to emit. */
+  relationXml?: string;
+  /** Logical-column -> physical `[Relation].[Column]` map for native joins. */
+  colsMap?: { key: string; value: string }[];
+  /** Pre-built <filter> blocks (data-source filters from the SQL WHERE). */
+  dsFilters?: string[];
   columns: Map<string, FieldInfo>; // physicalName -> info
   calcs: {
     name: string;
@@ -148,6 +157,102 @@ function nameTails(qualified: string): string[] {
     out.push(parts.slice(parts.length - take).join('.').toLowerCase());
   }
   return out;
+}
+
+/**
+ * Translate a dataset's SSRS query into the Databricks SQL the converter would
+ * embed as Custom SQL — re-pointing tables to the mapped Databricks tables and
+ * renaming columns per the field / join-key / filter-column mappings. SSRS
+ * `@parameters` are left intact (the export rewrites them to Tableau
+ * parameters). Shared by the Tableau generator and the "edit SQL" preview so
+ * what the user edits matches what export produces.
+ */
+export function translateDatasetSql(
+  dataset: SsrsDataSet,
+  mappings: ColumnMapping[],
+  dsTableMaps: TableMapping[],
+  connection: DatabricksConnection,
+  dataSources: SsrsDataSource[]
+): { sql: string; unresolved: string[]; usedCalendar: boolean; notes: string[] } {
+  const mapByKey = new Map<string, ColumnMapping>();
+  for (const m of mappings) mapByKey.set(m.sourceKey, m);
+  const mapped = dataset.fields
+    .filter((f): f is SsrsField => f.kind === 'data')
+    .map((f) => ({ f, m: mapByKey.get(`${dataset.name}::${f.name}`) }))
+    .filter(
+      (x): x is { f: SsrsField; m: ColumnMapping } =>
+        !!x.m && !!x.m.targetTable && !!x.m.targetColumn
+    );
+
+  const flatSql = (dataset.commandText ?? '').replace(/\s+/g, ' ');
+  const aliasesForColumn = (col: string): string[] => {
+    const f = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('([A-Za-z_][\\w$#]*)\\s*\\.\\s*[\\["`]?' + f + '[\\]"`]?(?![\\w$#])', 'gi');
+    const out = new Set<string>();
+    for (const m of flatSql.matchAll(re)) out.add(m[1]);
+    return [...out];
+  };
+  const renames: ColumnRename[] = [];
+  const pushRename = (ref: string, to: string) => {
+    if (!ref || !to) return;
+    const dot = ref.indexOf('.');
+    if (dot > 0) {
+      renames.push({ alias: ref.slice(0, dot), from: ref.slice(dot + 1), to });
+    } else {
+      renames.push({ from: ref, to });
+      for (const a of aliasesForColumn(ref)) renames.push({ alias: a, from: ref, to });
+    }
+  };
+  for (const { f, m } of mapped) {
+    if (f.dataField && m.targetColumn) pushRename(f.dataField, m.targetColumn);
+  }
+  for (const prefix of [`${dataset.name}::__key__::`, `${dataset.name}::__col__::`]) {
+    for (const m of mappings) {
+      if (m.sourceKey.startsWith(prefix) && m.targetColumn) {
+        pushRename(m.sourceKey.slice(prefix.length), m.targetColumn);
+      }
+    }
+  }
+
+  const alnum = (s: string) => s.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const tableMap = new Map<string, string>();
+  let usedCalendar = false;
+  for (const tm of dsTableMaps) {
+    const value =
+      tm.generate === 'calendar'
+        ? buildCalendarSql()
+        : `\`${tm.targetCatalog ?? connection.catalog}\`.\`${
+            tm.targetSchema ?? connection.schema
+          }\`.\`${tm.targetTable}\``;
+    if (tm.generate === 'calendar') usedCalendar = true;
+    for (const v of nameTails(tm.sourceTable)) tableMap.set(v, value);
+  }
+  const tableKeyOf = (m: ColumnMapping) =>
+    `${m.targetCatalog ?? connection.catalog}.${m.targetSchema ?? connection.schema}.${m.targetTable}`;
+  const targetTables = [...new Set(mapped.map(({ m }) => tableKeyOf(m)))].map((k) => {
+    const hit = mapped.find(({ m }) => tableKeyOf(m) === k)!.m;
+    return {
+      catalog: hit.targetCatalog ?? connection.catalog,
+      schema: hit.targetSchema ?? connection.schema,
+      table: hit.targetTable!,
+    };
+  });
+  const unresolved = dataset.referencedTables.filter((src) => {
+    if (nameTails(src).some((v) => tableMap.has(v))) return false;
+    const tail = alnum(src.split('.').pop() ?? src);
+    return !targetTables.some((t) => alnum(t.table) === tail);
+  });
+  const providerOf = (dsName?: string): string => {
+    const src = dataSources.find((s) => s.name === dsName);
+    return /ora/.test((src?.dataProvider ?? '').toLowerCase()) ? 'oracle' : 'sqlserver';
+  };
+  const r = translateSqlToDatabricks(dataset.commandText ?? '', {
+    targetTables,
+    tableMap: tableMap.size > 0 ? tableMap : undefined,
+    renames,
+    sourceClass: providerOf(dataset.dataSourceName),
+  });
+  return { sql: r.sql, unresolved, usedCalendar, notes: r.notes };
 }
 
 export function generateTwb(
@@ -243,11 +348,6 @@ export function generateTwb(
     return ds;
   };
 
-  const providerOf = (dsName?: string): string => {
-    const src = model.dataSources.find((s) => s.name === dsName);
-    return /ora/.test((src?.dataProvider ?? '').toLowerCase()) ? 'oracle' : 'sqlserver';
-  };
-
   const addField = (ds: Datasource, dataset: string, f: SsrsField, targetColumn: string) => {
     const datatype = tableauDatatype(f.typeName);
     const info: FieldInfo = {
@@ -261,6 +361,238 @@ export function generateTwb(
     fieldInfo.set(fieldKey(dataset, f.name), info);
   };
 
+  // Target relation a source table/alias maps to in the native model.
+  type NativeRel = { relName: string; catalog: string; schema: string; table: string; customSql?: string };
+
+  /**
+   * Build a NATIVE Tableau data model (real Databricks tables joined inside
+   * Tableau, no Custom SQL) for a dataset. Returns true on success (the
+   * datasource is registered), or false when the query can't be modelled
+   * natively so the caller should fall back to Custom SQL.
+   */
+  const buildNativeDatasource = (
+    dataset: SsrsDataSet,
+    mapped: { f: SsrsField; m: ColumnMapping }[],
+    dsTableMaps: TableMapping[]
+  ): string | null => {
+    // Returns null when a native model was built, or a short human reason why
+    // it fell back to Custom SQL.
+    const sql = dataset.commandText ?? '';
+    // Unsupported SQL shapes -> Custom SQL path handles these.
+    if (/\bunion\b/i.test(sql)) return 'the query uses UNION';
+    if (/\bhaving\b/i.test(sql)) return 'the query uses HAVING';
+    if (/\b(pivot|unpivot)\b/i.test(sql)) return 'the query uses PIVOT/UNPIVOT';
+    if (/\bselect\s+top\b/i.test(sql)) return 'the query uses SELECT TOP';
+    if (/\boffset\b/i.test(sql)) return 'the query uses OFFSET/FETCH';
+    if (/\bfrom\s*\(/i.test(sql)) return 'the query has a subquery in its FROM clause';
+
+    const relInfoOf = (tm: TableMapping): NativeRel =>
+      tm.generate === 'calendar'
+        ? { relName: 'Calendar', catalog: connection.catalog, schema: connection.schema, table: 'Calendar', customSql: buildCalendarSql() }
+        : {
+            relName: tm.targetTable!,
+            catalog: tm.targetCatalog ?? connection.catalog,
+            schema: tm.targetSchema ?? connection.schema,
+            table: tm.targetTable!,
+          };
+
+    // Source-table (and alias) tail -> target relation.
+    const tmByTail = new Map<string, NativeRel>();
+    for (const tm of dsTableMaps) {
+      if (!tm.targetTable && tm.generate !== 'calendar') continue;
+      const info = relInfoOf(tm);
+      for (const v of nameTails(tm.sourceTable)) tmByTail.set(v, info);
+    }
+    const resolveSrc = (ref: string): NativeRel | undefined => {
+      const clean = ref.replace(/[[\]"`]/g, '').toLowerCase();
+      const viaAlias = dataset.aliases?.[clean];
+      for (const cand of [viaAlias, ref].filter((x): x is string => !!x)) {
+        for (const t of nameTails(cand)) {
+          const hit = tmByTail.get(t);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+
+    // Every referenced table must resolve to a mapped Databricks table.
+    for (const t of dataset.referencedTables)
+      if (!resolveSrc(t)) return `source table "${t}" wasn't mapped to a Databricks table`;
+
+    // Participating relations (dedup by relation name).
+    const relByName = new Map<string, NativeRel>();
+    const addRel = (info: NativeRel) => {
+      const existing = relByName.get(info.relName);
+      if (!existing || (info.customSql && !existing.customSql)) relByName.set(info.relName, info);
+    };
+    for (const tm of dsTableMaps) {
+      if (!tm.targetTable && tm.generate !== 'calendar') continue;
+      addRel(relInfoOf(tm));
+    }
+    for (const { m } of mapped)
+      addRel({
+        relName: m.targetTable!,
+        catalog: m.targetCatalog ?? connection.catalog,
+        schema: m.targetSchema ?? connection.schema,
+        table: m.targetTable!,
+      });
+
+    const joins = dataset.joins ?? [];
+    if (relByName.size > 1 && joins.length === 0)
+      return 'multiple tables are used without a detected join';
+    for (const j of joins) {
+      if (!j.keys || j.keys.length === 0)
+        return `a join (${j.leftTable} / ${j.rightTable}) has no detected key columns`;
+      if (j.joinType === 'cross') return 'it uses a cross join';
+    }
+
+    const id = dsCounter++;
+    const connName = `databricks.ds${id}`;
+
+    // Resolve a join-key column ref (e.g. "o.RecordTypeId") to its Databricks
+    // column name using the explicit key / field mappings.
+    const mapByKeyCol = (ref: string): string => {
+      const norm = ref.replace(/[[\]"`]/g, '');
+      const bare = norm.split('.').pop() ?? norm;
+      for (const k of [
+        `${dataset.name}::__key__::${norm}`,
+        `${dataset.name}::__key__::${bare}`,
+        `${dataset.name}::__col__::${norm}`,
+        `${dataset.name}::__col__::${bare}`,
+      ]) {
+        const hit = mapByKey.get(k);
+        if (hit?.targetColumn) return hit.targetColumn;
+      }
+      const fm = mapped.find(({ f }) => (f.dataField ?? f.name).toLowerCase() === bare.toLowerCase());
+      return fm?.m.targetColumn ?? bare;
+    };
+
+    const relXmlByName = new Map<string, string>();
+    for (const [name, info] of relByName)
+      relXmlByName.set(
+        name,
+        info.customSql
+          ? `<relation connection='${connName}' name='${esc(name)}' type='text'>${esc(info.customSql)}</relation>`
+          : `<relation connection='${connName}' name='${esc(name)}' table='[${esc(info.schema)}].[${esc(info.table)}]' type='table' />`
+      );
+
+    const sideOf = (ref: string, fallback: string): NativeRel | undefined => {
+      const alias = ref.includes('.') ? ref.slice(0, ref.indexOf('.')) : '';
+      return resolveSrc(alias || ref) ?? resolveSrc(fallback);
+    };
+    const buildClause = (j: SqlJoin): string | undefined => {
+      const exprs: string[] = [];
+      for (const k of j.keys) {
+        const lRel = sideOf(k.left, j.leftTable);
+        const rRel = sideOf(k.right, j.rightTable);
+        if (!lRel || !rRel) return undefined;
+        exprs.push(
+          `<expression op='='><expression op='[${esc(lRel.relName)}].[${esc(mapByKeyCol(k.left))}]' /><expression op='[${esc(rRel.relName)}].[${esc(mapByKeyCol(k.right))}]' /></expression>`
+        );
+      }
+      if (exprs.length === 0) return undefined;
+      const inner = exprs.length === 1 ? exprs[0] : `<expression op='AND'>${exprs.join('')}</expression>`;
+      return `<clause type='join'>${inner}</clause>`;
+    };
+
+    let treeXml: string;
+    const single = relByName.size === 1;
+    if (joins.length === 0) {
+      treeXml = relXmlByName.get([...relByName.keys()][0])!;
+    } else {
+      const included = new Set<string>();
+      let tree = '';
+      for (const j of joins) {
+        const lRel = resolveSrc(j.leftTable);
+        const rRel = resolveSrc(j.rightTable);
+        if (!lRel || !rRel) return 'a join references a table that could not be resolved';
+        const clause = buildClause(j);
+        if (!clause) return 'a join key column could not be resolved';
+        const leftXml = tree || relXmlByName.get(lRel.relName)!;
+        const rightXml = relXmlByName.get(rRel.relName)!;
+        tree = `<relation connection='${connName}' join='${j.joinType}' type='join'>\n          ${clause}\n          ${leftXml}\n          ${rightXml}\n        </relation>`;
+        included.add(lRel.relName);
+        included.add(rRel.relName);
+      }
+      for (const name of relByName.keys())
+        if (!included.has(name)) return `table "${name}" isn't connected by any join`;
+      treeXml = tree;
+    }
+
+    const ds: Datasource = {
+      name: `federated.ds${id}`,
+      connName,
+      caption: dataset.name,
+      catalog: mapped[0].m.targetCatalog ?? connection.catalog,
+      schema: mapped[0].m.targetSchema ?? connection.schema,
+      table: dataset.name,
+      columns: new Map(),
+      calcs: [],
+      relationXml: treeXml,
+    };
+
+    if (single) {
+      for (const { f, m } of mapped) addField(ds, dataset.name, f, m.targetColumn!);
+    } else {
+      const usedLogical = new Set<string>();
+      const colsMap: { key: string; value: string }[] = [];
+      for (const { f, m } of mapped) {
+        let logical = `[${m.targetColumn}]`;
+        if (usedLogical.has(logical)) logical = `[${m.targetTable}_${m.targetColumn}]`;
+        usedLogical.add(logical);
+        colsMap.push({ key: logical, value: `[${m.targetTable}].[${m.targetColumn}]` });
+        const datatype = tableauDatatype(f.typeName);
+        const info: FieldInfo = {
+          dsName: ds.name,
+          physicalName: logical,
+          caption: f.name,
+          datatype,
+          role: roleFor(datatype, false),
+        };
+        ds.columns.set(logical, info);
+        fieldInfo.set(fieldKey(dataset.name, f.name), info);
+      }
+      ds.colsMap = colsMap;
+    }
+
+    datasources.set(`dataset::${dataset.name}`, ds);
+
+    const tableCount = relByName.size;
+    notes.push(
+      (
+        `Dataset "${dataset.name}" was built as a native Tableau data model: ${tableCount} table${
+          tableCount === 1 ? '' : 's'
+        } ${joins.length ? 'joined in Tableau ' : ''}with no Custom SQL, so you can edit it directly.`
+      ).replace(/\s+/g, ' ')
+    );
+    if ([...relByName.values()].some((r) => r.customSql))
+      notes.push(
+        `Dataset "${dataset.name}" includes a generated calendar (a computed date dimension joined in as a table).`
+      );
+    if (/\b(count|sum|avg|min|max)\s*\(/i.test(sql))
+      notes.push(
+        `Dataset "${dataset.name}": aggregations (COUNT/SUM/…) are now computed in Tableau — check each measure's aggregation in the view matches the original report.`
+      );
+    // Report parameters become Tableau parameters (the <Parameters> datasource
+    // is emitted from usedParams) so there is no Custom SQL at all.
+    const params = dataset.parameters ?? [];
+    for (const name of params) usedParams.set(name.toLowerCase(), name);
+    if (params.length)
+      notes.push(
+        `Dataset "${dataset.name}": parameter(s) ${params.join(
+          ', '
+        )} became Tableau parameters — wire them to the native model's filter in Tableau (they're not applied automatically).`
+      );
+
+    const whereMatch = /\bwhere\b([\s\S]*?)(?:\bgroup\s+by\b|\border\s+by\b|\bhaving\b|$)/i.exec(sql);
+    const whereText = whereMatch ? whereMatch[1].trim() : '';
+    if (whereText)
+      notes.push(
+        `Dataset "${dataset.name}": the report's WHERE filter was not auto-applied to the native model — add it in Tableau as a data-source filter: ${whereText}`
+      );
+    return null;
+  };
+
   for (const dataset of model.dataSets) {
     const mapped = dataset.fields
       .filter((f): f is SsrsField => f.kind === 'data')
@@ -271,15 +603,16 @@ export function generateTwb(
       );
     if (mapped.length === 0) continue;
 
-    // AI-remapped override: use the provided Databricks query verbatim as the
-    // Custom SQL for this dataset (a single connected datasource).
+    // Hand-edited (or AI-recommended) SQL override: use the provided Databricks
+    // query verbatim as the Custom SQL for this dataset (a single connected
+    // datasource). This wins over the native model and table mappings.
     const override = sqlOverrides?.[dataset.name]?.trim();
     if (override) {
       const id = dsCounter++;
       const ds: Datasource = {
         name: `federated.ds${id}`,
         connName: `databricks.ds${id}`,
-        caption: `${dataset.name} (AI model)`,
+        caption: `${dataset.name} (custom SQL)`,
         catalog: mapped[0].m.targetCatalog ?? connection.catalog,
         schema: mapped[0].m.targetSchema ?? connection.schema,
         table: dataset.name,
@@ -290,7 +623,7 @@ export function generateTwb(
       datasources.set(`dataset::${dataset.name}`, ds);
       for (const { f, m } of mapped) addField(ds, dataset.name, f, m.targetColumn!);
       notes.push(
-        `Dataset "${dataset.name}" uses the AI-recommended Databricks query as Custom SQL — review it in Tableau.`
+        `Dataset "${dataset.name}" uses your custom SQL query verbatim — review it in Tableau.`
       );
       continue;
     }
@@ -316,83 +649,25 @@ export function generateTwb(
       continue;
     }
 
+    // ---- Try a NATIVE Tableau data model (real tables joined in Tableau, no
+    // Custom SQL) so the workbook is fully editable and Tableau does the
+    // aggregation. Falls back to Custom SQL when the query can't be modelled
+    // natively; `nativeReason` explains why for the conversion notes.
+    const nativeReason = buildNativeDatasource(dataset, mapped, dsTableMaps);
+    if (nativeReason === null) continue;
+
     const id = dsCounter++;
-    // Build alias-aware column renames so two tables that share a column name
-    // can be renamed independently. A rename with `alias` only touches that
-    // table's occurrences (e.g. `o.Id`); a bare rename touches unqualified
-    // occurrences only.
-    const flatSql = (dataset.commandText ?? '').replace(/\s+/g, ' ');
-    const aliasesForColumn = (col: string): string[] => {
-      const f = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp('([A-Za-z_][\\w$#]*)\\s*\\.\\s*[\\["`]?' + f + '[\\]"`]?(?![\\w$#])', 'gi');
-      const out = new Set<string>();
-      for (const m of flatSql.matchAll(re)) out.add(m[1]);
-      return [...out];
-    };
-    const renames: ColumnRename[] = [];
-    const pushRename = (ref: string, to: string) => {
-      if (!ref || !to) return;
-      const dot = ref.indexOf('.');
-      if (dot > 0) {
-        // Already alias-qualified (e.g. "o.Id").
-        renames.push({ alias: ref.slice(0, dot), from: ref.slice(dot + 1), to });
-      } else {
-        // Bare column: rename unqualified occurrences, plus every alias that
-        // qualifies it in the query (so `r.name` renames alongside `name`).
-        renames.push({ from: ref, to });
-        for (const a of aliasesForColumn(ref)) renames.push({ alias: a, from: ref, to });
-      }
-    };
-    for (const { f, m } of mapped) {
-      if (f.dataField && m.targetColumn) pushRename(f.dataField, m.targetColumn);
-    }
-    // Fold in explicit join-key and filter/group-by column renames so the ON,
-    // WHERE, GROUP BY and ORDER BY clauses re-point too. Conventions:
-    //   "<dataset>::__key__::<alias.col|col>"  (join keys)
-    //   "<dataset>::__col__::<alias.col|col>"  (filter / group-by columns)
-    for (const prefix of [`${dataset.name}::__key__::`, `${dataset.name}::__col__::`]) {
-      for (const m of mappings) {
-        if (m.sourceKey.startsWith(prefix) && m.targetColumn) {
-          pushRename(m.sourceKey.slice(prefix.length), m.targetColumn);
-        }
-      }
-    }
-    const alnum = (s: string) => s.replace(/[^a-z0-9]/gi, '').toLowerCase();
-    // Build a precise source-table -> fully-qualified-Databricks-table map from
-    // the user's explicit matches, keyed by every name variant for robust lookup.
-    const tableMap = new Map<string, string>();
-    let usedCalendar = false;
-    for (const tm of dsTableMaps) {
-      // A "generate" mapping replaces the source table with a computed subquery
-      // (e.g. a date dimension) rather than a real Databricks table.
-      const value =
-        tm.generate === 'calendar'
-          ? buildCalendarSql()
-          : `\`${tm.targetCatalog ?? connection.catalog}\`.\`${
-              tm.targetSchema ?? connection.schema
-            }\`.\`${tm.targetTable}\``;
-      if (tm.generate === 'calendar') usedCalendar = true;
-      for (const v of nameTails(tm.sourceTable)) tableMap.set(v, value);
-    }
-    const targetTables = [...new Set(mapped.map(({ m }) => tableKeyOf(m)))].map((k) => {
-      const hit = mapped.find(({ m }) => tableKeyOf(m) === k)!.m;
-      return {
-        catalog: hit.targetCatalog ?? connection.catalog,
-        schema: hit.targetSchema ?? connection.schema,
-        table: hit.targetTable!,
-      };
-    });
-    const unresolved = dataset.referencedTables.filter((src) => {
-      if (nameTails(src).some((v) => tableMap.has(v))) return false;
-      const tail = alnum(src.split('.').pop() ?? src);
-      return !targetTables.some((t) => alnum(t.table) === tail);
-    });
-    const r = translateSqlToDatabricks(dataset.commandText!, {
-      targetTables,
-      tableMap: tableMap.size > 0 ? tableMap : undefined,
-      renames,
-      sourceClass: providerOf(dataset.dataSourceName),
-    });
+    // Translate the query to Databricks SQL (re-point tables + rename columns),
+    // then embed it as Custom SQL. An explicit per-dataset SQL override, if the
+    // user edited the query by hand, is handled earlier (sqlOverrides).
+    const translated = translateDatasetSql(
+      dataset,
+      mappings,
+      dsTableMaps,
+      connection,
+      model.dataSources
+    );
+    const { unresolved, usedCalendar } = translated;
     const ds: Datasource = {
       name: `federated.ds${id}`,
       connName: `databricks.ds${id}`,
@@ -402,7 +677,7 @@ export function generateTwb(
       table: dataset.name,
       columns: new Map(),
       calcs: [],
-      customSql: rewriteParams(r.sql, dataset.parameters ?? []),
+      customSql: rewriteParams(translated.sql, dataset.parameters ?? []),
     };
     datasources.set(`dataset::${dataset.name}`, ds);
     for (const { f, m } of mapped) addField(ds, dataset.name, f, m.targetColumn!);
@@ -413,9 +688,9 @@ export function generateTwb(
       );
     }
     notes.push(
-      `Dataset "${dataset.name}" was kept as Custom SQL (joins/filters preserved) — review the query in Tableau.`
+      `Dataset "${dataset.name}" was kept as Custom SQL because ${nativeReason}. Joins and filters are preserved — review the query in Tableau.`
     );
-    for (const n of r.notes) notes.push(`"${dataset.name}" SQL: ${n}`);
+    for (const n of translated.notes) notes.push(`"${dataset.name}" SQL: ${n}`);
     if (unresolved.length)
       notes.push(
         `Dataset "${dataset.name}": source table(s) ${unresolved.join(
@@ -497,6 +772,22 @@ export function generateTwb(
             `      </column>`
         )
         .join('\n');
+      const relation = ds.relationXml
+        ? ds.relationXml
+        : ds.customSql
+          ? `<relation connection='${ds.connName}' name='${esc(ds.table)}' type='text'>${esc(
+              ds.customSql
+            )}</relation>`
+          : `<relation connection='${ds.connName}' name='${esc(ds.table)}' table='[${esc(
+              ds.schema
+            )}].[${esc(ds.table)}]' type='table' />`;
+      const colsMapXml =
+        ds.colsMap && ds.colsMap.length
+          ? `\n        <cols>\n` +
+            ds.colsMap.map((c) => `          <map key='${esc(c.key)}' value='${esc(c.value)}' />`).join('\n') +
+            `\n        </cols>`
+          : '';
+      const filtersXml = ds.dsFilters && ds.dsFilters.length ? '\n' + ds.dsFilters.join('\n') : '';
       return `    <datasource caption='${esc(ds.caption)}' inline='true' name='${ds.name}' version='18.1'>
       <connection class='federated'>
         <named-connections>
@@ -504,16 +795,8 @@ export function generateTwb(
             <connection ${CONN_ATTRS(connection, ds.catalog, ds.schema)} />
           </named-connection>
         </named-connections>
-        ${
-          ds.customSql
-            ? `<relation connection='${ds.connName}' name='${esc(ds.table)}' type='text'>${esc(
-                ds.customSql
-              )}</relation>`
-            : `<relation connection='${ds.connName}' name='${esc(ds.table)}' table='[${esc(
-                ds.schema
-              )}].[${esc(ds.table)}]' type='table' />`
-        }
-      </connection>
+        ${relation}${colsMapXml}
+      </connection>${filtersXml}
 ${cols}
 ${calcs}
     </datasource>`;
@@ -731,6 +1014,20 @@ ${instances.join('\n')}
     if (item.type === 'chart' || item.type === 'tablix') makeWorksheet(item);
   }
 
+  // Warn about any visual that couldn't be turned into a sheet (so the user
+  // isn't surprised when a report with N visuals produces fewer worksheets).
+  const builtNames = new Set(worksheets.map((w) => w.name));
+  for (const item of model.items) {
+    if ((item.type === 'chart' || item.type === 'tablix') && !builtNames.has(item.name)) {
+      const ds = datasetDs.get(item.datasetName ?? '');
+      notes.push(
+        ds
+          ? `Visual "${item.name}" (${item.type}) wasn't built as a sheet because none of its fields are mapped to Databricks columns — map them on the dataset "${item.datasetName}" and export again.`
+          : `Visual "${item.name}" (${item.type}) wasn't built as a sheet because its dataset "${item.datasetName}" has no mapped columns yet.`
+      );
+    }
+  }
+
   const worksheetsXml = worksheets.map((w) => w.xml).join('\n');
 
   // ---- Dashboard (mirror SSRS layout) -------------------------------------
@@ -782,18 +1079,59 @@ ${zones.join('\n')}
       </zones>
     </dashboard>`;
 
-  const windowsXml = worksheets
+  // A <window class='worksheet'> must contain <cards> (Tableau's content model
+  // is `(cards, viewpoint?)` for worksheets; only dashboard windows use
+  // <viewpoints>). Emitting <viewpoints/> here makes Tableau refuse to load the
+  // workbook, so build the standard pages/filters/marks + columns/rows cards.
+  const worksheetWindows = worksheets
     .map(
-      (w) => `    <window class='worksheet' name='${esc(w.name)}'>
-      <viewpoints />
+      (w) => `    <window class='worksheet' name='${esc(w.name)}' maximized='true'>
+      <cards>
+        <edge name='left'>
+          <strip size='160'>
+            <card type='pages' />
+            <card type='filters' />
+            <card type='marks' />
+          </strip>
+        </edge>
+        <edge name='top'>
+          <strip size='2147483647'>
+            <card type='columns' />
+          </strip>
+          <strip size='2147483647'>
+            <card type='rows' />
+          </strip>
+        </edge>
+      </cards>
     </window>`
     )
     .join('\n');
 
+  // Dashboard window: <viewpoints> (one per sheet) then <active>, matching what
+  // Tableau itself writes for a dashboard without device-specific layouts.
+  const dashboardViewpoints = worksheets
+    .map((w) => `        <viewpoint name='${esc(w.name)}' />`)
+    .join('\n');
+  const dashboardWindow = `    <window class='dashboard' name='${esc(model.reportName)}'>
+      <viewpoints>
+${dashboardViewpoints}
+      </viewpoints>
+      <active id='-1' />
+    </window>`;
+
+  // Only emit worksheets/dashboards/windows when there's at least one sheet,
+  // so we never produce an empty dashboard window (which is invalid).
+  const hasSheets = worksheets.length > 0;
+  const worksheetsSection = hasSheets ? `  <worksheets>\n${worksheetsXml}\n  </worksheets>\n` : '';
+  const dashboardsSection = hasSheets ? `  <dashboards>\n${dashboardXml}\n  </dashboards>\n` : '';
+  const windowsSection = hasSheets
+    ? `  <windows source-height='30'>\n${worksheetWindows}\n${dashboardWindow}\n  </windows>\n`
+    : '';
+
   const xml = `<?xml version='1.0' encoding='utf-8' ?>
 
 <!-- Generated by the SSRS to Tableau Converter from ${esc(model.reportName)} -->
-<workbook source-platform='win' version='18.1' xmlns:user='http://www.tableausoftware.com/xml/user'>
+<workbook source-build='2021.1.0 (20211.21.0217.1203)' source-platform='win' version='18.1' xmlns:user='http://www.tableausoftware.com/xml/user'>
   <preferences>
     <preference name='ui.encoding.shelf.height' value='24' />
     <preference name='ui.shelf.height' value='26' />
@@ -801,20 +1139,7 @@ ${zones.join('\n')}
   <datasources>
 ${paramsXml}${dsXml}
   </datasources>
-  <worksheets>
-${worksheetsXml}
-  </worksheets>
-  <dashboards>
-${dashboardXml}
-  </dashboards>
-  <windows source-height='30'>
-${windowsXml}
-    <window class='dashboard' name='${esc(model.reportName)}'>
-      <viewpoints />
-      <active id='-1' />
-    </window>
-  </windows>
-</workbook>
+${worksheetsSection}${dashboardsSection}${windowsSection}</workbook>
 `;
 
   return { xml, notes };

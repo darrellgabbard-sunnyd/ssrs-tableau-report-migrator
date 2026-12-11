@@ -7,6 +7,7 @@ import type {
   ReportModel,
   SqlJoin,
   TableauModel,
+  TableMapping,
 } from '@shared/model';
 
 async function asError(res: Response): Promise<never> {
@@ -178,6 +179,23 @@ export async function recommendModel(input: {
     if (body.done && body.recommendation) return body.recommendation;
   }
   throw new Error('The AI analysis took too long. The warehouse may be starting — please retry.');
+}
+
+export async function translateSql(input: {
+  model: ReportModel;
+  datasetName: string;
+  mappings: ColumnMapping[];
+  tableMappings?: TableMapping[];
+  catalog?: string;
+  schema?: string;
+}): Promise<{ sql: string; unresolved: string[] }> {
+  const res = await fetch('/api/sql/translate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) return asError(res);
+  return (await res.json()) as { sql: string; unresolved: string[] };
 }
 
 export async function translateDates(input: {

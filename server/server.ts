@@ -2,7 +2,7 @@ import { createApp, server } from '@databricks/appkit';
 import { z } from 'zod';
 import type { Request, Response } from 'express';
 import { parseRdl } from './convert/rdl.js';
-import { generateTwb, packageTwbx } from './convert/tableau.js';
+import { generateTwb, packageTwbx, translateDatasetSql } from './convert/tableau.js';
 import {
   extractTwb,
   packageTwbxFromTwb,
@@ -74,6 +74,15 @@ const exportSchema = z.object({
   tableMappings: z.array(tableMappingSchema).max(2000).optional(),
   sqlOverrides: z.record(z.string(), z.string().max(100_000)).optional(),
   dateExprOverrides: z.record(z.string(), z.string().max(4000)).optional(),
+});
+
+const sqlTranslateSchema = z.object({
+  model: z.unknown(),
+  datasetName: z.string().max(400),
+  mappings: z.array(mappingSchema).max(5000),
+  catalog: z.string().max(200).optional(),
+  schema: z.string().max(200).optional(),
+  tableMappings: z.array(tableMappingSchema).max(2000).optional(),
 });
 
 const datesSchema = z.object({
@@ -238,6 +247,45 @@ await createApp({
         } catch (err) {
           console.error('Tableau export failed:', err);
           res.status(500).json({ error: 'Could not generate the Tableau workbook.' });
+        }
+      });
+
+      // -- Translate one dataset's SQL for the manual editor -----------------
+      app.post('/api/sql/translate', (req, res) => {
+        if (!guard(req, res)) return;
+        const parsed = sqlTranslateSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'The SQL translation request was invalid.' });
+          return;
+        }
+        const model = parsed.data.model as ReportModel;
+        const dataset = model.dataSets?.find((d) => d.name === parsed.data.datasetName);
+        if (!dataset) {
+          res.status(404).json({ error: 'That dataset was not found in the report.' });
+          return;
+        }
+        try {
+          const dsTableMaps = (parsed.data.tableMappings ?? []).filter(
+            (tm) => tm.datasetName === dataset.name
+          );
+          const result = translateDatasetSql(
+            dataset,
+            parsed.data.mappings,
+            dsTableMaps,
+            // host/httpPath aren't used by SQL translation — only catalog/schema
+            // as fallbacks when a table mapping doesn't specify them.
+            {
+              host: '',
+              httpPath: '',
+              catalog: parsed.data.catalog || 'catalog',
+              schema: parsed.data.schema || 'schema',
+            },
+            model.dataSources ?? []
+          );
+          res.json({ sql: result.sql, unresolved: result.unresolved });
+        } catch (err) {
+          console.error('SQL translate failed:', err);
+          res.status(500).json({ error: 'Could not translate the query to Databricks SQL.' });
         }
       });
 
